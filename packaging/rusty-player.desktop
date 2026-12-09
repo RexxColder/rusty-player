@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Rusty Player
+GenericName=Reproductor IPTV
+Comment=Reproductor de listas M3U y Xtream
+Comment[es]=TV en vivo, películas y series desde tu lista
+Exec=rusty-player
+TryExec=rusty-player
+Icon=rusty-player
+Terminal=false
+StartupNotify=true
+StartupWMClass=rusty-player
+Categories=AudioVideo;Player;Video;
+Keywords=iptv;m3u;xtream;tv;peliculas;series;reproductor;

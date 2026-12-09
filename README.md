@@ -57,6 +57,17 @@ crates/rusty-app     UI egui/eframe (binario rusty-player)
 El AppImage se publica en **Releases**. Requiere `libmpv` del sistema; no
 incluye el APK, datos ni credenciales de ningún panel.
 
+## Menú de aplicaciones (Linux)
+
+```bash
+cargo build --release -p rusty-app
+./packaging/install-user.sh
+```
+
+El script copia el binario a `~/.local/bin/rusty-player`, el ícono a
+`~/.local/share/icons` y el `.desktop` a `~/.local/share/applications`, y
+refresca el menú de KDE/GNOME.
+
 ## Notas
 
 - Probado en Linux/KDE Wayland. Windows no está verificado.
