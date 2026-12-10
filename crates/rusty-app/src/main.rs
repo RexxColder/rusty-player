@@ -5300,8 +5300,10 @@ fn fetch_m3u_url(url: &str) -> Result<Catalog, String> {
 
 fn get_json_once(url: &str) -> Result<serde_json::Value, String> {
     let result = ureq::get(url)
-        .set("User-Agent", "Magma Player/10")
-        .set("Accept", "application/json")
+        // El panel filtra las fichas por el UA del cliente Android: con
+        // "Magma Player/10" devuelve 404; con el UA Dalvik devuelve 200.
+        .set("User-Agent", DALVIK_UA)
+        .set("Accept", "*/*")
         .set("Accept-Encoding", "identity")
         .timeout(Duration::from_secs(15))
         .call();
