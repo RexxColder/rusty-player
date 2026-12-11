@@ -16,6 +16,8 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
+mod resolvers;
+
 // ---------------------------------------------------------------------------
 // Paleta (marca propia, inspirada en el degradé rojo→ámbar del original)
 // ---------------------------------------------------------------------------
@@ -76,6 +78,17 @@ fn main() -> eframe::Result<()> {
     let start_fullscreen = std::env::args().any(|arg| arg == "--fullscreen");
     let start_channels = std::env::args().any(|arg| arg == "--channels");
     let start_detached = std::env::args().any(|arg| arg == "--detach");
+    let play_episode = std::env::args()
+        .position(|arg| arg == "--play-episode")
+        .and_then(|index| std::env::args().nth(index + 1))
+        .and_then(|value| {
+            let mut parts = value.split([':', ',']);
+            Some((
+                parts.next()?.parse().ok()?,
+                parts.next()?.parse().ok()?,
+                parts.next()?.parse().ok()?,
+            ))
+        });
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -103,6 +116,7 @@ fn main() -> eframe::Result<()> {
                 start_fullscreen,
                 start_channels,
                 start_detached,
+                play_episode,
             )))
         }),
     )
@@ -151,6 +165,8 @@ enum Message {
     },
     /// El generador de tokens no devolvió una URL: se reintenta en silencio.
     PlayFailed,
+    /// El episodio no tiene ningún servidor reproducible.
+    PlayError(String),
 }
 
 enum SeriesMessage {
@@ -239,6 +255,7 @@ struct RustyApp {
     grid: bool,
     only_direct: bool,
     settings_open: bool,
+    about_open: bool,
     status: String,
     busy: bool,
     receiver: Option<mpsc::Receiver<Message>>,
@@ -298,6 +315,7 @@ struct RustyApp {
     autoplay: Option<i64>,
     initial_series: Option<i64>,
     initial_movie: Option<i64>,
+    pending_episode: Option<(i64, i32, i32)>,
     start_mini: bool,
     start_fullscreen: bool,
     start_channels: bool,
@@ -317,6 +335,7 @@ impl RustyApp {
         start_fullscreen: bool,
         start_channels: bool,
         start_detached: bool,
+        pending_episode: Option<(i64, i32, i32)>,
     ) -> Self {
         let mut style = (*cc.egui_ctx.style()).clone();
         style.spacing.item_spacing = Vec2::new(8.0, 8.0);
@@ -355,6 +374,7 @@ impl RustyApp {
             grid: false,
             only_direct: false,
             settings_open: false,
+            about_open: false,
             status: "Listo".into(),
             busy: false,
             receiver: None,
@@ -415,6 +435,7 @@ impl RustyApp {
             autoplay,
             initial_series,
             initial_movie,
+            pending_episode,
             start_mini,
             start_fullscreen,
             start_channels,
@@ -479,6 +500,34 @@ impl RustyApp {
     }
 
     fn maybe_autoplay(&mut self) {
+        if let Some((series_id, season, episode)) = self.pending_episode.take() {
+            let series = self.catalog.as_ref().and_then(|catalog| {
+                catalog
+                    .series
+                    .iter()
+                    .find(|series| series.id == series_id)
+                    .cloned()
+            });
+            let name = series
+                .as_ref()
+                .map(|series| format!("{} T{}E{:02}", series.name, season, episode))
+                .unwrap_or_else(|| format!("Serie {series_id} T{season}E{episode:02}"));
+            let stream = Stream {
+                id: 0,
+                name,
+                logo: series.as_ref().and_then(|series| series.cover.clone()),
+                group: series.as_ref().map(|series| series.name.clone()),
+                kind: MediaType::Series,
+                series_id: Some(series_id),
+                season: Some(season),
+                episode: Some(episode),
+                has_direct_url: false,
+                ..Default::default()
+            };
+            self.play(&stream);
+            return;
+        }
+
         let Some(id) = self.autoplay.take() else {
             return;
         };
@@ -607,6 +656,11 @@ impl RustyApp {
                         self.schedule_retry();
                     }
                 }
+                Message::PlayError(error) => {
+                    // Un episodio sin servidores no se reintenta: no tiene
+                    // sentido volver a pedir el mismo enlace.
+                    self.finish_playback(&error);
+                }
                 _ => {}
             }
             return;
@@ -647,7 +701,7 @@ impl RustyApp {
                     self.status = error;
                 }
             }
-            Message::PlayUrl { .. } | Message::PlayFailed => {}
+            Message::PlayUrl { .. } | Message::PlayFailed | Message::PlayError(_) => {}
         }
     }
 
@@ -678,11 +732,77 @@ impl RustyApp {
         self.play_started_at = Instant::now();
 
         let playlist = self.selected_playlist();
+        let is_xtream = playlist.as_ref().map(Playlist::is_xtream).unwrap_or(false);
+
+        // Los episodios no salen por `/stream/gen`: ese endpoint es del vivo y
+        // devuelve el promo `magma_playstore`. Magma pide `get_episode_links`
+        // y resuelve el servidor externo del episodio.
+        if stream.kind == MediaType::Series
+            && !stream.has_direct_url
+            && is_xtream
+            && stream.series_id.is_some()
+        {
+            let playlist = playlist.expect("playlist xtream");
+            let title = stream.name.clone();
+            let target = stream.clone();
+            let ctx = self.ctx.clone();
+            let (sender, receiver) = mpsc::channel();
+            self.play_receiver = Some(receiver);
+            if !silent {
+                self.status = "Buscando servidor del episodio…".into();
+            }
+            std::thread::spawn(move || {
+                let message = match resolvers::resolve_series_episode(&playlist, &target) {
+                    Ok(media) => Message::PlayUrl {
+                        title,
+                        url: media.url,
+                        headers: media.headers,
+                    },
+                    Err(error) => {
+                        Message::PlayError(format!("No pude reproducir el episodio: {error}"))
+                    }
+                };
+                let _ = sender.send(message);
+                ctx.request_repaint();
+            });
+            return;
+        }
+
+        // Las películas tampoco salen por `/stream/gen` (devuelve el promo o
+        // `magma_expired`). El panel expone `get_vod_links` con los mismos
+        // servidores externos que usan los episodios.
+        if stream.kind == MediaType::Movie && !stream.has_direct_url && is_xtream {
+            let playlist = playlist.expect("playlist xtream");
+            let title = stream.name.clone();
+            let target = stream.clone();
+            let ctx = self.ctx.clone();
+            let (sender, receiver) = mpsc::channel();
+            self.play_receiver = Some(receiver);
+            if !silent {
+                self.status = "Buscando servidor de la película…".into();
+            }
+            std::thread::spawn(move || {
+                let message = match resolvers::resolve_movie(&playlist, &target) {
+                    Ok(media) => Message::PlayUrl {
+                        title,
+                        url: media.url,
+                        headers: media.headers,
+                    },
+                    Err(error) => {
+                        Message::PlayError(format!("No pude reproducir la película: {error}"))
+                    }
+                };
+                let _ = sender.send(message);
+                ctx.request_repaint();
+            });
+            return;
+        }
+
         let needs_token = matches!(
             stream.kind,
             MediaType::Live | MediaType::Movie | MediaType::Series
         ) && !stream.has_direct_url
-            && playlist.as_ref().map(Playlist::is_xtream).unwrap_or(false);
+            && is_xtream;
 
         if needs_token {
             let playlist = playlist.expect("playlist xtream");
@@ -881,6 +1001,11 @@ impl RustyApp {
             .selected
             .and_then(|id| self.db.history(id, 80).ok())
             .unwrap_or_default();
+        // Las entradas viejas de series no guardaban serie/temporada/episodio;
+        // no se pueden reanudar sin adivinar. Se ocultan hasta que se vuelvan
+        // a abrir desde la ficha.
+        self.history
+            .retain(|entry| entry.kind != "series" || entry.series_id.is_some());
     }
 
     fn resume_position(&self, stream: &Stream) -> Option<f64> {
@@ -890,9 +1015,10 @@ impl RustyApp {
             _ => return None,
         };
         let playlist_id = self.selected?;
+        let item_id = history_item_id(stream);
         let entry = self
             .db
-            .history_for(playlist_id, stream.id, kind)
+            .history_for(playlist_id, item_id, kind)
             .ok()
             .flatten()?;
         if entry.position_ms < 30_000 {
@@ -920,9 +1046,10 @@ impl RustyApp {
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_secs() as i64)
             .unwrap_or(0);
+        let item_id = history_item_id(stream);
         let existing = self
             .db
-            .history_for(playlist_id, stream.id, kind)
+            .history_for(playlist_id, item_id, kind)
             .ok()
             .flatten();
         let duration_ms = if self.current_duration > 0.0 {
@@ -932,7 +1059,7 @@ impl RustyApp {
         };
         let entry = HistoryEntry {
             playlist_id,
-            item_id: stream.id,
+            item_id,
             kind: kind.to_string(),
             title: stream.name.clone(),
             subtitle: stream.group.clone(),
@@ -943,6 +1070,9 @@ impl RustyApp {
                 .unwrap_or(0),
             duration_ms,
             updated_at: now,
+            series_id: stream.series_id,
+            season: stream.season,
+            episode: stream.episode,
         };
         let _ = self.db.save_history(&entry);
         self.reload_history();
@@ -967,9 +1097,10 @@ impl RustyApp {
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_secs() as i64)
             .unwrap_or(0);
+        let item_id = history_item_id(&stream);
         let existing = self
             .db
-            .history_for(playlist_id, stream.id, kind)
+            .history_for(playlist_id, item_id, kind)
             .ok()
             .flatten();
         let duration_ms = if self.current_duration > 0.0 {
@@ -979,7 +1110,7 @@ impl RustyApp {
         };
         let entry = HistoryEntry {
             playlist_id,
-            item_id: stream.id,
+            item_id,
             kind: kind.to_string(),
             title: stream.name.clone(),
             subtitle: stream.group.clone(),
@@ -987,6 +1118,9 @@ impl RustyApp {
             position_ms: (self.current_position * 1000.0) as i64,
             duration_ms,
             updated_at: now,
+            series_id: stream.series_id,
+            season: stream.season,
+            episode: stream.episode,
         };
         let _ = self.db.save_history(&entry);
         self.reload_history();
@@ -1006,15 +1140,35 @@ impl RustyApp {
                 .find(|stream| stream.id == entry.item_id && stream.kind == kind)
                 .cloned()
         });
-        let stream = found.unwrap_or_else(|| Stream {
-            id: entry.item_id,
-            name: entry.title.clone(),
-            logo: entry.image.clone(),
-            group: entry.subtitle.clone(),
-            kind,
-            has_direct_url: false,
-            ..Default::default()
-        });
+        let stream = if kind == MediaType::Series {
+            let Some(series_id) = entry.series_id else {
+                self.status =
+                    "Ese episodio viejo no guardó la serie; abrila de nuevo desde Series".into();
+                return;
+            };
+            Stream {
+                id: entry.item_id,
+                name: entry.title.clone(),
+                logo: entry.image.clone(),
+                group: entry.subtitle.clone(),
+                kind,
+                has_direct_url: false,
+                series_id: Some(series_id),
+                season: entry.season,
+                episode: entry.episode,
+                ..Default::default()
+            }
+        } else {
+            found.unwrap_or_else(|| Stream {
+                id: entry.item_id,
+                name: entry.title.clone(),
+                logo: entry.image.clone(),
+                group: entry.subtitle.clone(),
+                kind,
+                has_direct_url: false,
+                ..Default::default()
+            })
+        };
         self.play(&stream);
     }
 
@@ -1145,6 +1299,9 @@ impl RustyApp {
             kind: MediaType::Series,
             container: episode.container.clone(),
             has_direct_url: false,
+            series_id: Some(series.id),
+            season: Some(season),
+            episode: Some(episode.number),
             ..Default::default()
         };
         self.close_series();
@@ -1592,16 +1749,31 @@ impl RustyApp {
 
         ui.with_layout(egui::Layout::bottom_up(Align::Min), |ui| {
             ui.add_space(6.0);
-            ui.label(RichText::new("v0.2 · Rusty Player").size(9.0).color(MUTED));
-            if ui
-                .add(
-                    egui::Button::new(RichText::new("Ajustes").size(12.0).color(MUTED))
-                        .frame(false),
-                )
-                .clicked()
-            {
-                self.settings_open = true;
-            }
+            ui.label(
+                RichText::new(format!("v{} · Rusty Player", env!("CARGO_PKG_VERSION")))
+                    .size(9.0)
+                    .color(MUTED),
+            );
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Ajustes").size(12.0).color(MUTED))
+                            .frame(false),
+                    )
+                    .clicked()
+                {
+                    self.settings_open = true;
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Acerca de").size(12.0).color(MUTED))
+                            .frame(false),
+                    )
+                    .clicked()
+                {
+                    self.about_open = true;
+                }
+            });
             ui.add_space(4.0);
             ui.checkbox(
                 &mut self.only_direct,
@@ -1864,30 +2036,6 @@ impl RustyApp {
                 )
             })
             .collect();
-
-        if let Some(hero) = items.first().cloned() {
-            let meta = format!(
-                "{} · {} · ★ {:.1}",
-                hero.year.map(|year| year.to_string()).unwrap_or_else(|| "VOD".into()),
-                hero.group.clone().unwrap_or_else(|| "Película".into()),
-                hero.rating.unwrap_or(0.0)
-            );
-            if hero_panel(
-                ui,
-                &hero.name,
-                &meta,
-                "Póster, año y rating del catálogo. Se reanuda donde lo dejaste.",
-                hero.logo.as_deref(),
-                "DESTACADO",
-                "Reproducir",
-            ) {
-                self.play(&hero);
-            }
-            ui.add_space(12.0);
-        }
-        self.category_chips(ui);
-        ui.add_space(8.0);
-
         let continue_items: Vec<HistoryEntry> = self
             .history
             .iter()
@@ -1895,52 +2043,82 @@ impl RustyApp {
             .take(8)
             .cloned()
             .collect();
-        if !continue_items.is_empty() {
-            ui.label(RichText::new("Continuar viendo").size(17.0).strong().color(WHITE));
-            ui.add_space(4.0);
-            let mut resume: Option<HistoryEntry> = None;
-            ui.horizontal(|ui| {
-                for entry in &continue_items {
-                    let stream = stream_from_history(entry);
-                    let fraction = if entry.duration_ms > 0 {
-                        (entry.position_ms as f32 / entry.duration_ms as f32).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    let response = poster_card(
-                        ui,
-                        &stream,
-                        self.is_favorite(stream.id),
-                        fraction,
-                        Vec2::new(164.0, 230.0),
-                    );
-                    if response.play {
-                        resume = Some(entry.clone());
-                    }
-                }
-            });
-            if let Some(entry) = resume {
-                self.play_history(&entry);
-            }
-            ui.add_space(10.0);
-        }
+        let hero = items.first().cloned();
+        let shown = &items[..items.len().min(self.visible_limit)];
 
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Películas").size(17.0).strong().color(WHITE));
-            ui.label(RichText::new(format!("{}", items.len())).size(10.0).color(MUTED));
-        });
-        if items.is_empty() {
-            ui.add_space(20.0);
-            ui.label(RichText::new("Sin resultados").color(MUTED));
-            return;
-        }
+        let mut hero_play: Option<Stream> = None;
+        let mut resume: Option<HistoryEntry> = None;
         let mut detail: Option<Stream> = None;
         let mut toggle: Option<i64> = None;
         let mut more = false;
-        let shown = &items[..items.len().min(self.visible_limit)];
+
+        // Todo el contenido va dentro del mismo ScrollArea: si el hero y
+        // "Continuar viendo" quedan afuera, la grilla no tiene altura y las
+        // películas de abajo no se pueden alcanzar.
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                if let Some(hero) = &hero {
+                    let meta = format!(
+                        "{} · {} · ★ {:.1}",
+                        hero.year.map(|year| year.to_string()).unwrap_or_else(|| "VOD".into()),
+                        hero.group.clone().unwrap_or_else(|| "Película".into()),
+                        hero.rating.unwrap_or(0.0)
+                    );
+                    if hero_panel(
+                        ui,
+                        &hero.name,
+                        &meta,
+                        "Póster, año y rating del catálogo. Se reanuda donde lo dejaste.",
+                        hero.logo.as_deref(),
+                        "DESTACADO",
+                        "Reproducir",
+                    ) {
+                        hero_play = Some(hero.clone());
+                    }
+                    ui.add_space(12.0);
+                }
+
+                self.category_chips(ui);
+                ui.add_space(8.0);
+
+                if !continue_items.is_empty() {
+                    ui.label(RichText::new("Continuar viendo").size(17.0).strong().color(WHITE));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        for entry in &continue_items {
+                            let stream = stream_from_history(entry);
+                            let fraction = if entry.duration_ms > 0 {
+                                (entry.position_ms as f32 / entry.duration_ms as f32)
+                                    .clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let response = poster_card(
+                                ui,
+                                &stream,
+                                self.is_favorite(stream.id),
+                                fraction,
+                                Vec2::new(164.0, 230.0),
+                            );
+                            if response.play {
+                                resume = Some(entry.clone());
+                            }
+                        }
+                    });
+                    ui.add_space(10.0);
+                }
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Películas").size(17.0).strong().color(WHITE));
+                    ui.label(RichText::new(format!("{}", items.len())).size(10.0).color(MUTED));
+                });
+                if items.is_empty() {
+                    ui.add_space(20.0);
+                    ui.label(RichText::new("Sin resultados").color(MUTED));
+                    return;
+                }
+
                 let card = Vec2::new(164.0, 230.0);
                 let columns = ((ui.available_width() + 16.0) / (card.x + 16.0))
                     .floor()
@@ -1993,11 +2171,18 @@ impl RustyApp {
                     }
                 }
             });
+
         if more {
             self.visible_limit = (self.visible_limit + 60).min(items.len());
         }
         if let Some(id) = toggle {
             self.toggle_favorite(id);
+        }
+        if let Some(stream) = hero_play {
+            self.play(&stream);
+        }
+        if let Some(entry) = resume {
+            self.play_history(&entry);
         }
         if let Some(stream) = detail {
             self.open_movie(stream);
@@ -3437,13 +3622,110 @@ impl RustyApp {
                 ui.label(RichText::new("Acerca de").size(15.0).strong().color(WHITE));
                 ui.label(
                     RichText::new(
-                        "Rusty Player 0.2 — TV en vivo, películas y series. Sin anuncios ni telemetría.",
+                        "Rusty Player — TV en vivo, películas y series. Sin anuncios ni telemetría.",
                     )
                     .size(11.0)
                     .color(MUTED),
                 );
+                if ui.button("Ver créditos y licencias").clicked() {
+                    self.about_open = true;
+                }
             });
         self.settings_open = open;
+    }
+
+    fn about_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.about_open;
+        egui::Window::new("Acerca de Rusty Player")
+            .open(&mut open)
+            .resizable(true)
+            .collapsible(false)
+            .default_width(560.0)
+            .max_height(640.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.heading(RichText::new("Rusty Player").color(WHITE));
+                        ui.label(
+                            RichText::new(format!(
+                                "Versión {} · Rust + egui + libmpv",
+                                env!("CARGO_PKG_VERSION")
+                            ))
+                            .size(11.0)
+                            .color(MUTED),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(
+                                "Reproductor de listas M3U/M3U8 y paneles Xtream Codes para \
+                                 Linux y Windows. Sin anuncios, telemetría ni premium.",
+                            )
+                            .size(12.0)
+                            .color(WHITE),
+                        );
+
+                        ui.add_space(12.0);
+                        ui.label(RichText::new("Créditos").size(15.0).strong().color(AMBER));
+                        for line in [
+                            "Rusty Player: reimplementación propia en Rust + egui.",
+                            "Reproducción: libmpv / mpv (GPLv2+).",
+                            "Interfaz: egui / eframe (MIT OR Apache-2.0).",
+                            "Datos: SQLite / rusqlite.",
+                            "Red: ureq y libcurl.",
+                            "Gracias a la comunidad de Rust y a los proyectos open source.",
+                        ] {
+                            ui.label(RichText::new(format!("• {line}")).size(11.0).color(MUTED));
+                        }
+
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new("Compatibilidad")
+                                .size(15.0)
+                                .strong()
+                                .color(AMBER),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Probado con el tipo de servidor M3U que usa Magma Player. \
+                                 También acepta paneles Xtream Codes (player_api.php).",
+                            )
+                            .size(11.0)
+                            .color(MUTED),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "No está afiliado a Magma Player ni incluye su código, assets, \
+                                 APK, datos o credenciales.",
+                            )
+                            .size(11.0)
+                            .color(MUTED),
+                        );
+
+                        ui.add_space(12.0);
+                        ui.label(RichText::new("Licencia").size(15.0).strong().color(AMBER));
+                        ui.label(
+                            RichText::new(
+                                "El código de Rusty Player es MIT OR Apache-2.0. libmpv es \
+                                 GPLv2+; si redistribuís el binario, revisá las obligaciones \
+                                 de licencia correspondientes.",
+                            )
+                            .size(11.0)
+                            .color(MUTED),
+                        );
+
+                        ui.add_space(12.0);
+                        ui.hyperlink_to(
+                            "Repositorio en GitHub",
+                            "https://github.com/RexxColder/rusty-player",
+                        );
+                        ui.add_space(8.0);
+                        if ui.button("Cerrar").clicked() {
+                            self.about_open = false;
+                        }
+                    });
+            });
+        self.about_open = open && self.about_open;
     }
 
     fn add_window(&mut self, ctx: &egui::Context) {
@@ -4012,6 +4294,9 @@ impl eframe::App for RustyApp {
         if self.settings_open {
             self.settings_window(ctx);
         }
+        if self.about_open {
+            self.about_window(ctx);
+        }
         if self.add_open {
             self.add_window(ctx);
         }
@@ -4444,18 +4729,39 @@ fn history_row(ui: &mut Ui, entry: &HistoryEntry) -> bool {
     response.clicked()
 }
 
+/// Clave estable para el historial. Los paneles Xtream reutilizan el mismo
+/// `id` de episodio en todas las series (por ejemplo, el E01 suele ser 11),
+/// así que para series se arma una clave con serie + temporada + episodio.
+fn history_item_id(stream: &Stream) -> i64 {
+    if stream.kind == MediaType::Series {
+        if let (Some(series_id), Some(season), Some(episode)) =
+            (stream.series_id, stream.season, stream.episode)
+        {
+            return series_id
+                .saturating_mul(100_000_000)
+                .saturating_add(i64::from(season.max(0)) * 100_000)
+                .saturating_add(i64::from(episode.max(0)));
+        }
+    }
+    stream.id
+}
+
 fn stream_from_history(entry: &HistoryEntry) -> Stream {
+    let kind = match entry.kind.as_str() {
+        "live" => MediaType::Live,
+        "series" => MediaType::Series,
+        _ => MediaType::Movie,
+    };
     Stream {
         id: entry.item_id,
         name: entry.title.clone(),
         logo: entry.image.clone(),
         group: entry.subtitle.clone(),
-        kind: if entry.kind == "live" {
-            MediaType::Live
-        } else {
-            MediaType::Movie
-        },
+        kind,
         has_direct_url: false,
+        series_id: entry.series_id,
+        season: entry.season,
+        episode: entry.episode,
         ..Default::default()
     }
 }
@@ -5057,7 +5363,7 @@ fn media_headers(device: &str) -> Vec<(String, String)> {
 }
 
 const DALVIK_UA: &str =
-    "Dalvik/2.1.0 (Linux; U; Android 13; sdk_gphone64_x86_64 Build/TE1A.240213.009)";
+    "Dalvik/2.1.0 (Linux; U; Android 14; Pixel 8 Pro Build/AP1A.240505.005)";
 
 /// Pide a `/stream/gen/{id}` una URL/token de sesión para el vivo.
 ///
@@ -5285,6 +5591,9 @@ fn fetch_m3u_url(url: &str) -> Result<Catalog, String> {
             has_direct_url: true,
             year: None,
             rating: None,
+            series_id: None,
+            season: None,
+            episode: None,
         });
     }
 
@@ -5298,7 +5607,7 @@ fn fetch_m3u_url(url: &str) -> Result<Catalog, String> {
     })
 }
 
-fn get_json_once(url: &str) -> Result<serde_json::Value, String> {
+pub(crate) fn get_json_once(url: &str) -> Result<serde_json::Value, String> {
     let result = ureq::get(url)
         // El panel filtra las fichas por el UA del cliente Android: con
         // "Magma Player/10" devuelve 404; con el UA Dalvik devuelve 200.
@@ -5490,5 +5799,32 @@ mod tests {
     fn recorta_nombres_largos() {
         assert_eq!(truncate("corto", 10), "corto");
         assert_eq!(truncate("una cadena larga", 8), "una cad…");
+    }
+
+    #[test]
+    fn la_clave_de_historial_de_series_no_colisiona() {
+        let a = Stream {
+            id: 11,
+            kind: MediaType::Series,
+            series_id: Some(4616),
+            season: Some(1),
+            episode: Some(1),
+            ..Default::default()
+        };
+        let b = Stream {
+            id: 11,
+            kind: MediaType::Series,
+            series_id: Some(4615),
+            season: Some(1),
+            episode: Some(1),
+            ..Default::default()
+        };
+        assert_ne!(history_item_id(&a), history_item_id(&b));
+        let movie = Stream {
+            id: 11,
+            kind: MediaType::Movie,
+            ..Default::default()
+        };
+        assert_eq!(history_item_id(&movie), 11);
     }
 }

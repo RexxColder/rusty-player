@@ -25,23 +25,48 @@ Reimplementación propia en Rust + egui, sin código, assets ni marca del origin
   la derecha, panel desplegable desde la derecha con buscador y cambio de canal.
 - **Películas y series**: ficha con descripción vía `get_vod_info`; temporadas y
   episodios vía `get_series_info`; reintentos silenciosos ante 404/rate-limit.
+  Los episodios se reproducen por `get_episode_links` y las películas por
+  `get_vod_links`, ambos con el resolvedor de DoodStream (y mirrors), no por el
+  generador de sesiones del vivo.
 - **Paginación**: las grillas muestran 60 ítems y “Mostrar más” para no cargar
   miles de tarjetas/imágenes de golpe.
 
+## Compatibilidad
+
+- Listas **M3U/M3U8** y paneles **Xtream Codes** (`player_api.php`).
+- Probado con el tipo de servidor M3U que usa **Magma Player** (TV en vivo,
+  películas y series).
+- No está afiliado a Magma Player ni incluye su código, assets, APK, datos o
+  credenciales.
+
+## Créditos
+
+- **Rusty Player**: reimplementación propia en Rust + egui.
+- **Reproducción**: libmpv / mpv (GPLv2+).
+- **Interfaz**: egui / eframe (MIT OR Apache-2.0).
+- **Datos**: SQLite / rusqlite.
+- **Red**: ureq y libcurl.
+- Gracias a la comunidad de Rust y a los proyectos open source.
+
 ## Compilar
 
-Necesitás Rust estable, y **libmpv** instalado (`mpv` en Arch, `libmpv` en
-Debian/Ubuntu). En Linux también hacen falta las dependencias de egui/winit
-(Wayland o X11 + OpenGL).
+Necesitás Rust estable, **libmpv** (`mpv` en Arch, `libmpv` en Debian/Ubuntu)
+y **libcurl** (para resolver los servidores externos de episodios). En Linux
+también hacen falta las dependencias de egui/winit (Wayland o X11 + OpenGL).
 
 ```bash
-cargo test                 # 37 tests + 1 test real ignorado
+cargo test                 # 47 tests + 4 pruebas reales ignoradas
 cargo build --release -p rusty-app
 ./target/release/rusty-player
+
+# abrir directo un episodio (serie:temporada:episodio)
+./target/release/rusty-player --play-episode 4616:1:1
 ```
 
-En Windows, libmpv se carga en runtime: poné `libmpv-2.dll` junto al ejecutable
-o en el `PATH`.
+En Windows, el zip de **Releases** incluye `rusty-player.exe` y
+`libmpv-2.dll`; descomprimí todo en la misma carpeta y ejecutá el exe. También
+se puede compilar con `cargo build --release --target x86_64-pc-windows-gnu`.
+La versión Windows se prueba bajo **Wine/Proton**.
 
 ## Estructura
 

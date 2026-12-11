@@ -95,6 +95,72 @@ pub fn series_url(playlist: &Playlist, episode_id: i64, extension: &str) -> Stri
     )
 }
 
+/// Enlace externo que devuelve `get_episode_links` para un episodio.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EpisodeLink {
+    pub id: i64,
+    pub url: String,
+    pub language: String,
+    pub quality: String,
+    pub resolution: String,
+}
+
+/// URL del endpoint que lista los servidores de un episodio.
+///
+/// Ojo: `episode` es el número de episodio, no el `id` del episodio.
+pub fn episode_links_url(
+    playlist: &Playlist,
+    series_id: i64,
+    season: i32,
+    episode: i32,
+) -> String {
+    let series_id = series_id.to_string();
+    let season = season.to_string();
+    let episode = episode.to_string();
+    api_url(
+        playlist,
+        "get_episode_links",
+        &[
+            ("serie", &series_id),
+            ("season", &season),
+            ("episode", &episode),
+        ],
+    )
+}
+
+/// URL del endpoint que lista los servidores de una película.
+pub fn vod_links_url(playlist: &Playlist, vod_id: i64) -> String {
+    let vod_id = vod_id.to_string();
+    api_url(playlist, "get_vod_links", &[("vod_id", &vod_id)])
+}
+
+/// Parsea la respuesta de `get_episode_links` / `get_vod_links` (un array
+/// de servidores con la misma forma).
+pub fn parse_episode_links(value: &Value) -> Vec<EpisodeLink> {
+    value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let url = get_string(item, &["url"])?;
+                    let url = url.trim();
+                    if url.is_empty() {
+                        return None;
+                    }
+                    Some(EpisodeLink {
+                        id: get_i64_multi(item, &["id"]),
+                        url: url.to_string(),
+                        language: get_string(item, &["language"]).unwrap_or_default(),
+                        quality: get_string(item, &["quality"]).unwrap_or_default(),
+                        resolution: get_string(item, &["resolution"]).unwrap_or_default(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub fn parse_categories(value: &Value, kind: MediaType) -> Vec<Category> {
     value
         .as_array()
@@ -146,6 +212,9 @@ pub fn parse_live_streams(value: &Value, playlist: &Playlist) -> Vec<Stream> {
                         has_direct_url,
                         year: None,
                         rating: None,
+                        series_id: None,
+                        season: None,
+                        episode: None,
                     })
                 })
                 .collect()
@@ -192,6 +261,9 @@ pub fn parse_vod_streams(value: &Value, playlist: &Playlist) -> Vec<Stream> {
                         rating: get_string(item, &["rating_5based", "rating"])
                             .and_then(|value| value.parse::<f32>().ok())
                             .filter(|value| *value > 0.0),
+                        series_id: None,
+                        season: None,
+                        episode: None,
                     })
                 })
                 .collect()
@@ -508,5 +580,38 @@ mod tests {
         assert_eq!(info.seasons[0].number, 1);
         assert_eq!(info.seasons[0].episodes[0].id, 11);
         assert_eq!(info.seasons[1].episodes[0].title, "E2.1");
+    }
+
+    #[test]
+    fn links_de_episodio() {
+        let value = json!([
+            {"id": 701768, "url": "https://playmogo.com/e/qj43bh53w23w",
+             "resolution": "", "quality": "HD", "language": "latino"},
+            {"id": 701772, "url": "https://voe.example/e/x", "quality": "HD"}
+        ]);
+        let links = parse_episode_links(&value);
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].url, "https://playmogo.com/e/qj43bh53w23w");
+        assert_eq!(links[0].language, "latino");
+        assert_eq!(links[0].quality, "HD");
+        assert_eq!(links[1].id, 701772);
+    }
+
+    #[test]
+    fn url_de_links_de_episodio() {
+        assert_eq!(
+            episode_links_url(&playlist(), 4616, 1, 3),
+            "http://panel.example/player_api.php?username=user&password=pass\
+             &action=get_episode_links&serie=4616&season=1&episode=3"
+        );
+    }
+
+    #[test]
+    fn url_de_links_de_pelicula() {
+        assert_eq!(
+            vod_links_url(&playlist(), 14838),
+            "http://panel.example/player_api.php?username=user&password=pass\
+             &action=get_vod_links&vod_id=14838"
+        );
     }
 }

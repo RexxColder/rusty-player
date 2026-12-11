@@ -29,6 +29,12 @@ pub struct HistoryEntry {
     pub position_ms: i64,
     pub duration_ms: i64,
     pub updated_at: i64,
+    /// Serie, temporada y episodio (solo `kind = "series"`). Permiten
+    /// reanudar el episodio correcto y no confundirlo con otra serie que
+    /// reutiliza el mismo `id` de episodio.
+    pub series_id: Option<i64>,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
 }
 
 pub struct Database {
@@ -110,6 +116,17 @@ impl Database {
         let _ = self
             .conn
             .execute("ALTER TABLE playlist ADD COLUMN stream_base TEXT NOT NULL DEFAULT ''", []);
+        // Migración para el historial de series: sin estos datos, dos series
+        // que reutilizan el mismo id de episodio comparten la posición.
+        let _ = self
+            .conn
+            .execute("ALTER TABLE history ADD COLUMN series_id INTEGER", []);
+        let _ = self
+            .conn
+            .execute("ALTER TABLE history ADD COLUMN season INTEGER", []);
+        let _ = self
+            .conn
+            .execute("ALTER TABLE history ADD COLUMN episode INTEGER", []);
         Ok(())
     }
 
@@ -337,15 +354,19 @@ impl Database {
     pub fn save_history(&self, entry: &HistoryEntry) -> Result<()> {
         self.conn.execute(
             "INSERT INTO history
-             (playlist_id, item_id, kind, title, subtitle, image, position_ms, duration_ms, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             (playlist_id, item_id, kind, title, subtitle, image, position_ms,
+              duration_ms, updated_at, series_id, season, episode)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(playlist_id, item_id, kind) DO UPDATE SET
                 title = excluded.title,
                 subtitle = excluded.subtitle,
                 image = excluded.image,
                 position_ms = excluded.position_ms,
                 duration_ms = excluded.duration_ms,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at,
+                series_id = excluded.series_id,
+                season = excluded.season,
+                episode = excluded.episode",
             params![
                 entry.playlist_id,
                 entry.item_id,
@@ -355,7 +376,10 @@ impl Database {
                 entry.image,
                 entry.position_ms,
                 entry.duration_ms,
-                entry.updated_at
+                entry.updated_at,
+                entry.series_id,
+                entry.season,
+                entry.episode
             ],
         )?;
         Ok(())
@@ -364,7 +388,7 @@ impl Database {
     pub fn history(&self, playlist_id: i64, limit: i64) -> Result<Vec<HistoryEntry>> {
         let mut stmt = self.conn.prepare(
             "SELECT playlist_id, item_id, kind, title, subtitle, image,
-                    position_ms, duration_ms, updated_at
+                    position_ms, duration_ms, updated_at, series_id, season, episode
              FROM history WHERE playlist_id = ?1
              ORDER BY updated_at DESC LIMIT ?2",
         )?;
@@ -379,6 +403,9 @@ impl Database {
                 position_ms: row.get(6)?,
                 duration_ms: row.get(7)?,
                 updated_at: row.get(8)?,
+                series_id: row.get(9)?,
+                season: row.get(10)?,
+                episode: row.get(11)?,
             })
         })?;
         let mut out = Vec::new();
@@ -398,7 +425,7 @@ impl Database {
             .conn
             .query_row(
                 "SELECT playlist_id, item_id, kind, title, subtitle, image,
-                        position_ms, duration_ms, updated_at
+                        position_ms, duration_ms, updated_at, series_id, season, episode
                  FROM history WHERE playlist_id = ?1 AND item_id = ?2 AND kind = ?3",
                 params![playlist_id, item_id, kind],
                 |row| {
@@ -412,6 +439,9 @@ impl Database {
                         position_ms: row.get(6)?,
                         duration_ms: row.get(7)?,
                         updated_at: row.get(8)?,
+                        series_id: row.get(9)?,
+                        season: row.get(10)?,
+                        episode: row.get(11)?,
                     })
                 },
             )
@@ -546,6 +576,9 @@ mod tests {
             position_ms: 90_000,
             duration_ms: 600_000,
             updated_at: 1_700_000_000,
+            series_id: None,
+            season: None,
+            episode: None,
         };
         db.save_history(&entry).unwrap();
         let loaded = db.history_for(id, 42, "movie").unwrap().unwrap();
@@ -564,6 +597,35 @@ mod tests {
         );
         db.clear_history(id).unwrap();
         assert!(db.history(id, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn historial_de_series_con_metadatos() {
+        let db = Database::open_in_memory().unwrap();
+        let id = db.save_playlist(&playlist()).unwrap();
+        let entry = HistoryEntry {
+            playlist_id: id,
+            item_id: 4615_0001_0001,
+            kind: "series".into(),
+            title: "Otra serie T1E01".into(),
+            subtitle: Some("Otra serie".into()),
+            image: None,
+            position_ms: 30_000,
+            duration_ms: 2_700_000,
+            updated_at: 1_700_000_000,
+            series_id: Some(4615),
+            season: Some(1),
+            episode: Some(1),
+        };
+        db.save_history(&entry).unwrap();
+        let loaded = db
+            .history_for(id, entry.item_id, "series")
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.series_id, Some(4615));
+        assert_eq!(loaded.season, Some(1));
+        assert_eq!(loaded.episode, Some(1));
+        assert_eq!(loaded.position_ms, 30_000);
     }
 
     #[test]

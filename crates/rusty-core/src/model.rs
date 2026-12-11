@@ -131,6 +131,15 @@ pub struct Stream {
     pub year: Option<i32>,
     /// Puntuación del panel (0–10).
     pub rating: Option<f32>,
+    /// Serie a la que pertenece un episodio (para `get_episode_links`).
+    #[serde(default)]
+    pub series_id: Option<i64>,
+    /// Temporada del episodio.
+    #[serde(default)]
+    pub season: Option<i32>,
+    /// Número de episodio dentro de la temporada.
+    #[serde(default)]
+    pub episode: Option<i32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
