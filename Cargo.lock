@@ -2891,7 +2891,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rusty-app"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "curl",
  "eframe",
@@ -2910,7 +2910,7 @@ dependencies = [
 
 [[package]]
 name = "rusty-core"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -2920,7 +2920,7 @@ dependencies = [
 
 [[package]]
 name = "rusty-player"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "libloading",
  "thiserror 2.0.21",
@@ -2928,7 +2928,7 @@ dependencies = [
 
 [[package]]
 name = "rusty-store"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "rusqlite",
  "rusty-core",

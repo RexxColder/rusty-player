@@ -1024,18 +1024,72 @@ impl RustyApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
     }
 
-    fn seek_relative(&mut self, delta: f64) {
-        if self.current_stream.as_ref().map(|stream| stream.kind) != Some(MediaType::Movie) {
-            return;
-        }
-        let mut target = (self.current_position + delta).max(0.0);
-        if self.current_duration > 0.0 {
-            target = target.min((self.current_duration - 1.0).max(0.0));
-        }
+    fn seek_to(&mut self, target: f64) {
+        let target = if self.current_duration > 0.0 {
+            target.clamp(0.0, (self.current_duration - 1.0).max(0.0))
+        } else {
+            target.max(0.0)
+        };
         if let Err(error) = self.engine.seek(target) {
             self.status = error.to_string();
         } else {
             self.current_position = target;
+        }
+    }
+
+    fn seek_relative(&mut self, delta: f64) {
+        if !matches!(
+            self.current_stream.as_ref().map(|stream| stream.kind),
+            Some(MediaType::Movie) | Some(MediaType::Series)
+        ) {
+            return;
+        }
+        self.seek_to(self.current_position + delta);
+    }
+
+    /// Barra de progreso interactiva: click o arrastre para ir a ese tiempo.
+    fn seek_bar(&mut self, ui: &mut Ui, width: f32) {
+        let duration = self.current_duration.max(0.0);
+        let fraction = if duration > 0.0 {
+            (self.current_position / duration).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let (rect, response) =
+            ui.allocate_exact_size(Vec2::new(width, 14.0), Sense::click_and_drag());
+        let painter = ui.painter();
+        let radius = egui::CornerRadius::same(7);
+        painter.rect_filled(rect, radius, CARD2);
+
+        let filled = rect.width() * fraction;
+        if filled > 0.0 {
+            painter.rect_filled(
+                Rect::from_min_size(rect.min, Vec2::new(filled, rect.height())),
+                radius,
+                AMBER,
+            );
+        }
+        let handle_x = (rect.left() + filled).clamp(rect.left() + 7.0, rect.right() - 7.0);
+        painter.circle_filled(
+            egui::pos2(handle_x, rect.center().y),
+            7.0,
+            if response.hovered() || response.dragged() {
+                WHITE
+            } else {
+                AMBER
+            },
+        );
+
+        if duration > 0.0 && (response.clicked() || response.dragged()) {
+            if let Some(pointer) = response.interact_pointer_pos() {
+                self.seek_to(time_at_x(rect, pointer.x, duration));
+            }
+        }
+
+        if response.hovered() {
+            if let Some(pointer) = response.hover_pos() {
+                response.on_hover_text(fmt_time(time_at_x(rect, pointer.x, duration)));
+            }
         }
     }
 
@@ -3433,17 +3487,7 @@ impl RustyApp {
                 if ui.small_button("+10").clicked() {
                     self.seek_relative(10.0);
                 }
-                let fraction = if self.current_duration > 0.0 {
-                    (self.current_position / self.current_duration).clamp(0.0, 1.0) as f32
-                } else {
-                    0.0
-                };
-                ui.add(
-                    egui::ProgressBar::new(fraction)
-                        .desired_width(320.0)
-                        .fill(AMBER)
-                        .show_percentage(),
-                );
+                self.seek_bar(ui, 320.0);
                 ui.label(
                     RichText::new(format!(
                         "{} / {}",
@@ -3517,7 +3561,7 @@ impl RustyApp {
         let is_vod = self
             .current_stream
             .as_ref()
-            .map(|stream| stream.kind == MediaType::Movie)
+            .map(|stream| matches!(stream.kind, MediaType::Movie | MediaType::Series))
             .unwrap_or(false);
         ui.horizontal(|ui| {
             if icon_button(ui, if self.paused { Icon::Play } else { Icon::Pause }, WHITE).clicked() {
@@ -3533,17 +3577,7 @@ impl RustyApp {
                 if ui.small_button("+10").clicked() {
                     self.seek_relative(10.0);
                 }
-                let fraction = if self.current_duration > 0.0 {
-                    (self.current_position / self.current_duration).clamp(0.0, 1.0) as f32
-                } else {
-                    0.0
-                };
-                ui.add(
-                    egui::ProgressBar::new(fraction)
-                        .desired_width(180.0)
-                        .fill(AMBER)
-                        .show_percentage(),
-                );
+                self.seek_bar(ui, 180.0);
                 ui.label(
                     RichText::new(format!(
                         "{} / {}",
@@ -4957,6 +4991,15 @@ fn stream_from_history(entry: &HistoryEntry) -> Stream {
     }
 }
 
+/// Convierte la posición X del click/drag en un tiempo de reproducción.
+fn time_at_x(rect: Rect, x: f32, duration: f64) -> f64 {
+    if duration <= 0.0 || rect.width() <= 0.0 {
+        return 0.0;
+    }
+    let fraction = ((x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64;
+    fraction * duration
+}
+
 fn fmt_time(seconds: f64) -> String {
     let seconds = seconds.max(0.0) as u64;
     format!("{:02}:{:02}", seconds / 60, seconds % 60)
@@ -5990,6 +6033,16 @@ mod tests {
     fn recorta_nombres_largos() {
         assert_eq!(truncate("corto", 10), "corto");
         assert_eq!(truncate("una cadena larga", 8), "una cad…");
+    }
+
+    #[test]
+    fn la_barra_mapea_el_click_al_tiempo() {
+        let rect = Rect::from_min_size(egui::pos2(100.0, 0.0), Vec2::new(400.0, 14.0));
+        assert!((time_at_x(rect, 100.0, 1000.0) - 0.0).abs() < 0.01);
+        assert!((time_at_x(rect, 300.0, 1000.0) - 500.0).abs() < 0.01);
+        assert!((time_at_x(rect, 500.0, 1000.0) - 1000.0).abs() < 0.01);
+        assert!((time_at_x(rect, 50.0, 1000.0) - 0.0).abs() < 0.01);
+        assert!((time_at_x(rect, 600.0, 1000.0) - 1000.0).abs() < 0.01);
     }
 
     #[test]
