@@ -2891,7 +2891,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rusty-app"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "curl",
  "eframe",
@@ -2905,11 +2905,12 @@ dependencies = [
  "serde_json",
  "ureq",
  "url",
+ "winres",
 ]
 
 [[package]]
 name = "rusty-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -2919,7 +2920,7 @@ dependencies = [
 
 [[package]]
 name = "rusty-player"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "libloading",
  "thiserror 2.0.21",
@@ -2927,7 +2928,7 @@ dependencies = [
 
 [[package]]
 name = "rusty-store"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "rusqlite",
  "rusty-core",
@@ -3380,6 +3381,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
 dependencies = [
  "pin-project-lite",
+]
+
+[[package]]
+name = "toml"
+version = "0.5.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4f7f0dd8d50a853a531c426359045b1998f04219d88799810762cd4ad314234"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -4235,6 +4245,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "winres"
+version = "0.1.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b68db261ef59e9e52806f688020631e987592bd83619edccda9c47d42cde4f6c"
+dependencies = [
+ "toml",
 ]
 
 [[package]]

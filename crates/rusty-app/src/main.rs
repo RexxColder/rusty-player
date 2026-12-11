@@ -90,11 +90,19 @@ fn main() -> eframe::Result<()> {
             ))
         });
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1440.0, 900.0])
+        .with_min_inner_size([1000.0, 650.0])
+        .with_title("Rusty Player")
+        // En Wayland la taskbar/título se resuelven por app_id + .desktop;
+        // en X11/Windows además se usa el icono de la ventana.
+        .with_app_id("rusty-player");
+    if let Some(icon) = app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([1000.0, 650.0])
-            .with_title("Rusty Player"),
+        viewport,
         ..Default::default()
     };
 
@@ -120,6 +128,19 @@ fn main() -> eframe::Result<()> {
             )))
         }),
     )
+}
+
+/// Icono de la ventana (título/taskbar). Se embebe en el binario para que no
+/// dependa de que el tema del sistema tenga instalado el PNG.
+fn app_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../../../packaging/rusty-player.png");
+    let image = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (width, height) = image.dimensions();
+    Some(egui::IconData {
+        rgba: image.into_raw(),
+        width,
+        height,
+    })
 }
 
 fn data_dir() -> PathBuf {

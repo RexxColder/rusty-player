@@ -10,6 +10,8 @@ Reimplementación propia en Rust + egui, sin código, assets ni marca del origin
 - **Primer arranque**: pide una lista M3U o Xtream (`get.php` / `player_api.php`).
 - **3 modos**: TV en vivo, Películas y Series, con búsqueda, filtros, favoritos e
   historial.
+- **Icono propio**: logo de Rusty en el título y la taskbar de Linux y Windows
+  (`app_id` para Wayland y `.ico` embebido en el exe).
 - **Historial + resume**: guarda el progreso de películas y episodios y muestra
   “Continuar viendo”.
 - **Video embebido con libmpv**: render por software dentro de la ventana, sin
