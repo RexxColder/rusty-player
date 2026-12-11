@@ -208,6 +208,12 @@ enum DetachedCommand {
     Stop,
 }
 
+#[derive(Clone)]
+struct SeriesQueue {
+    series: Series,
+    info: SeriesInfo,
+}
+
 #[derive(Default)]
 struct DetachedState {
     title: String,
@@ -297,6 +303,9 @@ struct RustyApp {
     retry_count: u32,
     current: Option<String>,
     current_stream: Option<Stream>,
+    series_queue: Option<SeriesQueue>,
+    auto_next_at: Option<Instant>,
+    auto_next_stream: Option<Stream>,
     current_position: f64,
     current_duration: f64,
     pending_start: Option<f64>,
@@ -416,6 +425,9 @@ impl RustyApp {
             retry_count: 0,
             current: None,
             current_stream: None,
+            series_queue: None,
+            auto_next_at: None,
+            auto_next_stream: None,
             current_position: 0.0,
             current_duration: 0.0,
             pending_start: None,
@@ -726,7 +738,16 @@ impl RustyApp {
         }
     }
 
+    fn cancel_auto_next(&mut self) {
+        self.auto_next_at = None;
+        self.auto_next_stream = None;
+    }
+
     fn play(&mut self, stream: &Stream) {
+        self.cancel_auto_next();
+        if stream.kind != MediaType::Series {
+            self.series_queue = None;
+        }
         self.retry_count = 0;
         self.retry_at = None;
         self.fullscreen_channels_open = false;
@@ -972,6 +993,7 @@ impl RustyApp {
     }
 
     fn finish_playback(&mut self, status: &str) {
+        self.cancel_auto_next();
         let _ = self.engine.stop();
         self.current = None;
         self.current_stream = None;
@@ -1300,6 +1322,25 @@ impl RustyApp {
         self.series_receiver = None;
     }
 
+    /// Siguiente episodio de la serie en curso, o el primero de la temporada
+    /// siguiente si el actual era el último.
+    fn next_episode_stream(&self) -> Option<Stream> {
+        let queue = self.series_queue.as_ref()?;
+        let current = self.current_stream.as_ref()?;
+        if current.kind != MediaType::Series {
+            return None;
+        }
+        if current.series_id != Some(queue.series.id) {
+            return None;
+        }
+        next_episode_from_info(
+            &queue.series,
+            &queue.info,
+            current.season?,
+            current.episode?,
+        )
+    }
+
     fn play_episode(&mut self, series: &Series, season: i32, episode: &Episode) {
         let base = format!("{} T{}E{:02}", series.name, season, episode.number);
         let title = if episode.title.trim().is_empty() {
@@ -1325,7 +1366,12 @@ impl RustyApp {
             episode: Some(episode.number),
             ..Default::default()
         };
+        let queue = self.series_info.clone().map(|info| SeriesQueue {
+            series: series.clone(),
+            info,
+        });
         self.close_series();
+        self.series_queue = queue;
         self.play(&stream);
     }
 
@@ -1460,6 +1506,11 @@ impl RustyApp {
         let idle = self.engine.is_idle();
         let kind = self.current_stream.as_ref().map(|stream| stream.kind);
         if idle {
+            // Si ya hay un auto-next esperando, no reiniciar el contador en
+            // cada poll (el video sigue idle hasta que arranque el próximo).
+            if self.auto_next_at.is_some() {
+                return;
+            }
             self.save_current_progress();
             let resumable = matches!(
                 kind,
@@ -1469,7 +1520,19 @@ impl RustyApp {
                 && self.current_duration > 0.0
                 && self.current_position >= (self.current_duration - 15.0).max(0.0);
             if finished {
-                self.finish_playback("Reproducción finalizada");
+                if kind == Some(MediaType::Series) {
+                    if let Some(next) = self.next_episode_stream() {
+                        self.auto_next_stream = Some(next);
+                        self.auto_next_at =
+                            Some(Instant::now() + Duration::from_secs(5));
+                        self.status = "Siguiente episodio en 5 s…".into();
+                        self.ctx.request_repaint_after(Duration::from_secs(5));
+                        return;
+                    }
+                    self.finish_playback("Fin de la serie");
+                } else {
+                    self.finish_playback("Reproducción finalizada");
+                }
             } else if self.play_started_at.elapsed() >= Duration::from_secs(6) {
                 // El canal se cayó, expiró el token o el 404 del panel:
                 // reintentamos en silencio, sin cerrar el reproductor.
@@ -1490,7 +1553,27 @@ impl RustyApp {
         }
     }
 
+    fn poll_auto_next(&mut self) {
+        let Some(at) = self.auto_next_at else {
+            return;
+        };
+        let now = Instant::now();
+        if now < at {
+            let remaining = at - now;
+            let seconds = remaining.as_secs().max(1);
+            self.status = format!("Siguiente episodio en {seconds} s…");
+            self.ctx.request_repaint_after(remaining);
+            return;
+        }
+        self.auto_next_at = None;
+        let Some(stream) = self.auto_next_stream.take() else {
+            return;
+        };
+        self.play(&stream);
+    }
+
     fn stop_playback(&mut self) {
+        self.cancel_auto_next();
         self.save_current_progress();
         self.play_receiver = None;
         let _ = self.engine.stop();
@@ -3275,6 +3358,36 @@ impl RustyApp {
                 MUTED,
             );
         }
+        if let Some(at) = self.auto_next_at {
+            let remaining = at
+                .saturating_duration_since(Instant::now())
+                .as_secs()
+                .max(1);
+            painter.rect_filled(
+                video,
+                egui::CornerRadius::same(12),
+                Color32::from_black_alpha(150),
+            );
+            painter.text(
+                video.center() - Vec2::new(0.0, 14.0),
+                Align2::CENTER_CENTER,
+                "Siguiente episodio",
+                FontId::proportional(20.0),
+                WHITE,
+            );
+            let next = self
+                .auto_next_stream
+                .as_ref()
+                .map(|stream| truncate(&stream.name, 60))
+                .unwrap_or_else(|| "…".to_string());
+            painter.text(
+                video.center() + Vec2::new(0.0, 16.0),
+                Align2::CENTER_CENTER,
+                format!("{next} en {remaining} s"),
+                FontId::proportional(13.0),
+                AMBER,
+            );
+        }
         painter.rect_stroke(
             video,
             egui::CornerRadius::same(12),
@@ -4213,6 +4326,7 @@ impl eframe::App for RustyApp {
         self.poll();
         self.run_pending_retry();
         self.poll_playback();
+        self.poll_auto_next();
 
         if self.start_fullscreen && self.current.is_some() && self.player_open {
             self.start_fullscreen = false;
@@ -4241,6 +4355,11 @@ impl eframe::App for RustyApp {
             }
             if ctx.input(|input| input.key_pressed(egui::Key::ArrowRight)) {
                 self.seek_relative(10.0);
+            }
+            if ctx.input(|input| input.key_pressed(egui::Key::End))
+                && self.current_duration > 0.0
+            {
+                self.seek_relative(self.current_duration - self.current_position - 5.0);
             }
             if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
                 if self.fullscreen {
@@ -4748,6 +4867,57 @@ fn history_row(ui: &mut Ui, entry: &HistoryEntry) -> bool {
         false,
     );
     response.clicked()
+}
+
+/// Calcula el siguiente episodio dentro de la misma temporada o, si el actual
+/// era el último, el primero de la temporada siguiente.
+fn next_episode_from_info(
+    series: &Series,
+    info: &SeriesInfo,
+    season_number: i32,
+    episode_number: i32,
+) -> Option<Stream> {
+    let cover = info.info.cover.clone().or_else(|| series.cover.clone());
+    let build = |season: &rusty_core::model::Season, episode: &Episode| {
+        let base = format!(
+            "{} T{}E{:02}",
+            series.name, season.number, episode.number
+        );
+        let title = if episode.title.trim().is_empty() {
+            base
+        } else {
+            format!("{base} · {}", episode.title.trim())
+        };
+        Stream {
+            id: episode.id,
+            name: title,
+            logo: cover.clone(),
+            group: Some(series.name.clone()),
+            kind: MediaType::Series,
+            container: episode.container.clone(),
+            has_direct_url: false,
+            series_id: Some(series.id),
+            season: Some(season.number),
+            episode: Some(episode.number),
+            ..Default::default()
+        }
+    };
+
+    if let Some(season) = info.seasons.iter().find(|s| s.number == season_number) {
+        let index = season
+            .episodes
+            .iter()
+            .position(|episode| episode.number == episode_number)?;
+        if let Some(next) = season.episodes.get(index + 1) {
+            return Some(build(season, next));
+        }
+    }
+
+    let next_season = info
+        .seasons
+        .iter()
+        .find(|season| season.number > season_number && !season.episodes.is_empty())?;
+    Some(build(next_season, next_season.episodes.first()?))
 }
 
 /// Clave estable para el historial. Los paneles Xtream reutilizan el mismo
@@ -5820,6 +5990,116 @@ mod tests {
     fn recorta_nombres_largos() {
         assert_eq!(truncate("corto", 10), "corto");
         assert_eq!(truncate("una cadena larga", 8), "una cad…");
+    }
+
+    #[test]
+    fn siguiente_episodio_en_la_misma_temporada() {
+        let series = Series {
+            id: 10,
+            name: "Serie".into(),
+            cover: Some("http://cover".into()),
+            ..Default::default()
+        };
+        let info = SeriesInfo {
+            info: series.clone(),
+            seasons: vec![
+                rusty_core::model::Season {
+                    number: 1,
+                    episodes: vec![
+                        Episode {
+                            id: 11,
+                            season: 1,
+                            number: 1,
+                            title: "E1".into(),
+                            ..Default::default()
+                        },
+                        Episode {
+                            id: 12,
+                            season: 1,
+                            number: 2,
+                            title: "E2".into(),
+                            ..Default::default()
+                        },
+                    ],
+                },
+                rusty_core::model::Season {
+                    number: 2,
+                    episodes: vec![Episode {
+                        id: 21,
+                        season: 2,
+                        number: 1,
+                        title: "E2.1".into(),
+                        ..Default::default()
+                    }],
+                },
+            ],
+        };
+        let next = next_episode_from_info(&series, &info, 1, 1).expect("siguiente");
+        assert_eq!(next.id, 12);
+        assert_eq!(next.season, Some(1));
+        assert_eq!(next.episode, Some(2));
+        assert_eq!(next.logo.as_deref(), Some("http://cover"));
+    }
+
+    #[test]
+    fn siguiente_episodio_salta_de_temporada() {
+        let series = Series {
+            id: 10,
+            name: "Serie".into(),
+            ..Default::default()
+        };
+        let info = SeriesInfo {
+            info: series.clone(),
+            seasons: vec![
+                rusty_core::model::Season {
+                    number: 1,
+                    episodes: vec![Episode {
+                        id: 11,
+                        season: 1,
+                        number: 1,
+                        title: "E1".into(),
+                        ..Default::default()
+                    }],
+                },
+                rusty_core::model::Season {
+                    number: 2,
+                    episodes: vec![Episode {
+                        id: 21,
+                        season: 2,
+                        number: 1,
+                        title: "E2.1".into(),
+                        ..Default::default()
+                    }],
+                },
+            ],
+        };
+        let next = next_episode_from_info(&series, &info, 1, 1).expect("siguiente");
+        assert_eq!(next.id, 21);
+        assert_eq!(next.season, Some(2));
+        assert_eq!(next.episode, Some(1));
+    }
+
+    #[test]
+    fn no_hay_siguiente_al_final_de_la_serie() {
+        let series = Series {
+            id: 10,
+            name: "Serie".into(),
+            ..Default::default()
+        };
+        let info = SeriesInfo {
+            info: series.clone(),
+            seasons: vec![rusty_core::model::Season {
+                number: 1,
+                episodes: vec![Episode {
+                    id: 11,
+                    season: 1,
+                    number: 1,
+                    title: "E1".into(),
+                    ..Default::default()
+                }],
+            }],
+        };
+        assert!(next_episode_from_info(&series, &info, 1, 1).is_none());
     }
 
     #[test]

@@ -14,6 +14,8 @@ Reimplementación propia en Rust + egui, sin código, assets ni marca del origin
   (`app_id` para Wayland y `.ico` embebido en el exe).
 - **Historial + resume**: guarda el progreso de películas y episodios y muestra
   “Continuar viendo”.
+- **Auto-next**: al terminar un capítulo espera 5 segundos y carga el siguiente;
+  si terminó la temporada, salta al primer capítulo de la temporada siguiente.
 - **Video embebido con libmpv**: render por software dentro de la ventana, sin
   abrir un mpv externo. Cambiar de canal es `loadfile replace` sobre el mismo
   handle, así que no se cierra el reproductor.
@@ -57,7 +59,7 @@ y **libcurl** (para resolver los servidores externos de episodios). En Linux
 también hacen falta las dependencias de egui/winit (Wayland o X11 + OpenGL).
 
 ```bash
-cargo test                 # 47 tests + 4 pruebas reales ignoradas
+cargo test                 # 50 tests + 4 pruebas reales ignoradas
 cargo build --release -p rusty-app
 ./target/release/rusty-player
 
